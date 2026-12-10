@@ -606,6 +606,91 @@ impl ThumbPool {
     }
 }
 
+const WM_ASSOC_CHANGED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
+struct AssocState {
+    on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+unsafe fn dispatch_assoc_event(hwnd: windows::Win32::Foundation::HWND, event: i32) {
+    use windows::Win32::UI::Shell::SHCNE_ASSOCCHANGED;
+    use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AssocState;
+    if (event as u32 & SHCNE_ASSOCCHANGED.0) != 0 && !ptr.is_null() {
+        unsafe { ((*ptr).on_change)() };
+    }
+}
+
+unsafe extern "system" fn assoc_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{HANDLE, LRESULT};
+    use windows::Win32::UI::Shell::{SHChangeNotification_Lock, SHChangeNotification_Unlock};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CREATESTRUCTW, DefWindowProcW, GWLP_USERDATA, SetWindowLongPtrW, WM_NCCREATE,
+    };
+    unsafe {
+        match msg {
+            WM_NCCREATE => {
+                let cs = &*(lp.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_ASSOC_CHANGED => {
+                let mut ev = 0i32;
+                let lock = SHChangeNotification_Lock(HANDLE(wp.0 as *mut _), lp.0 as u32, None, Some(&mut ev));
+                if !lock.0.is_null() && !lock.is_invalid() {
+                    let _ = SHChangeNotification_Unlock(lock);
+                }
+                dispatch_assoc_event(hwnd, ev);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+/// Watches for Windows' file-association change notification (`SHCNE_ASSOCCHANGED`) on a dedicated
+/// hidden window thread and calls `on_change` whenever a change arrives. It lives for the process:
+/// image caches do too, and Windows tears the window down on exit.
+pub fn watch_assoc_changes(on_change: impl Fn() + Send + Sync + 'static) {
+    let _ = std::thread::Builder::new()
+        .name("rf-assoc-watch".into())
+        .spawn(move || unsafe {
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNRF_NewDelivery, SHCNRF_ShellLevel, SHChangeNotifyEntry, SHChangeNotifyRegister};
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, MSG, RegisterClassW, TranslateMessage,
+                WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+            };
+            use windows::core::w;
+
+            ensure_com();
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let class = w!("rustyfiles.AssocWatch");
+            let wc = WNDCLASSW { lpfnWndProc: Some(assoc_wndproc), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&wc);
+            let raw = Box::into_raw(Box::new(AssocState { on_change: Box::new(on_change) }));
+            let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW, class, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(hinst.into()), Some(raw as *const _)) else {
+                drop(Box::from_raw(raw));
+                return;
+            };
+            let entry = SHChangeNotifyEntry { pidl: std::ptr::null_mut(), fRecursive: true.into() };
+            if SHChangeNotifyRegister(hwnd, SHCNRF_ShellLevel | SHCNRF_NewDelivery, SHCNE_ASSOCCHANGED.0 as i32, WM_ASSOC_CHANGED, 1, &entry) == 0 {
+                log::warn!("assoc watch: SHChangeNotifyRegister failed");
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        })
+        .ok();
+}
+
 #[cfg(test)]
 mod tests {
     /// Issue 1440: a JPG the shell gave no thumbnail for showed its icon. Our own decoders make one from the file alone, at the asked

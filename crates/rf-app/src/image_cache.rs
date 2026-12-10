@@ -101,6 +101,36 @@ fn file_picture_key(pane: bool, dir: &Path, name: &str, modified_ms: &impl Hash,
 
 /// Changes when the icons of customised folders are to be asked for again (`refresh_folder_icons`).
 static FOLDER_ICON_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Changes when Windows' file associations change (`SHCNE_ASSOCCHANGED`), so cached type icons are asked for again (issue 1715).
+static ASSOC_GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Makes extension-icon keys different after Windows reports an association change (issue 1715).
+pub fn refresh_type_icons(cx: &mut App) {
+    ASSOC_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    for cache in crate::thumb_cache::live_caches(cx) {
+        cache.update(cx, |_, cx| cx.notify());
+    }
+}
+
+fn ensure_assoc_watch(cx: &mut App) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let (tx, mut rx) = mpsc::unbounded::<()>();
+    rf_win::thumbs::watch_assoc_changes(move || {
+        let _ = tx.unbounded_send(());
+    });
+    cx.spawn(async move |cx| {
+        while rx.next().await.is_some() {
+            // Coalesce rapid SHCNE_ASSOCCHANGED bursts into a single refresh.
+            cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+            while rx.try_recv().is_ok() {}
+            cx.update(refresh_type_icons);
+        }
+    })
+    .detach();
+}
 
 /// The generic pictures (a file type's icon, a folder's, a shell item's: every key outside the thumbnails' LRU) made in any window,
 /// for the first frame of the next one. Each window keeps a cache of its own, so a new window drew its rows with our placeholder
@@ -306,6 +336,7 @@ impl ImageCache {
         let stats = Arc::new(crate::thumb_cache::CacheStats::default());
         let weak = cx.weak_entity();
         crate::thumb_cache::register(weak, stats.clone(), cx);
+        ensure_assoc_watch(cx);
         // a changed limit applies at once (a lower one frees pictures now, not at the next miss)
         let sub = cx.observe_global::<crate::settings::Settings>(|this, cx| {
             let budget = crate::thumb_cache::budget(cx);
@@ -485,7 +516,7 @@ impl ImageCache {
             let generation = FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed);
             key_of(&[&"path", &dir, &&*e.name, &e.modified_ms, &size, &generation])
         } else {
-            key_of(&[&"ext", &&*e.ext, &size])
+            key_of(&[&"ext", &&*e.ext, &size, &ASSOC_GEN.load(std::sync::atomic::Ordering::Relaxed)])
         };
         let path = dir.join(&*e.name);
         // Per-file icons (exe/lnk/…) are unbounded in number: keep them in the LRU too.
@@ -844,7 +875,7 @@ impl ImageCache {
         } else if e.is_dir() {
             key_of(&[&"dirL", &key_size])
         } else {
-            key_of(&[&"extL", &&*e.ext, &key_size])
+            key_of(&[&"extL", &&*e.ext, &key_size, &ASSOC_GEN.load(std::sync::atomic::Ordering::Relaxed)])
         };
         let path = dir.join(&*e.name);
         let kind = if wants_thumb { Kind::Thumbnail } else { Kind::Icon };
@@ -876,7 +907,7 @@ impl ImageCache {
         } else if e.is_dir() {
             key_of(&[&"winIconDir", &key_size])
         } else {
-            key_of(&[&"winIconExt", &&*e.ext, &key_size])
+            key_of(&[&"winIconExt", &&*e.ext, &key_size, &ASSOC_GEN.load(std::sync::atomic::Ordering::Relaxed)])
         };
         let path = dir.join(&*e.name);
         let r = self.lookup(key, || Request::new(key, path, size, Kind::Icon), own);

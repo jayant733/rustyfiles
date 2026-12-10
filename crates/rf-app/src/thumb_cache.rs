@@ -86,14 +86,18 @@ pub fn totals(cx: &App) -> (usize, usize, usize) {
     })
 }
 
-/// Empties every cache. Only memory: see the module comment.
-pub fn clear_all(cx: &mut App) -> Cleared {
-    let live: Vec<Entity<ImageCache>> = match cx.try_global::<Registry>() {
+/// Live image caches across open windows, quick search, preview/properties and desktop.
+pub fn live_caches(cx: &App) -> Vec<Entity<ImageCache>> {
+    match cx.try_global::<Registry>() {
         Some(r) => r.caches.iter().filter_map(|(w, _)| w.upgrade()).collect(),
         None => Vec::new(),
-    };
+    }
+}
+
+/// Empties every cache. Only memory: see the module comment.
+pub fn clear_all(cx: &mut App) -> Cleared {
     let mut total = Cleared { images: 0, bytes: 0 };
-    for c in live {
+    for c in live_caches(cx) {
         let (images, bytes) = c.update(cx, |c, cx| c.clear_all(cx));
         total.images += images;
         total.bytes += bytes;
